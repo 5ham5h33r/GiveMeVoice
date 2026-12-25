@@ -254,7 +254,10 @@ function handleMessage(m) {
     case "transcript": addTurn(m); break;
     case "transcript-translation": attachTranslation(m); break;
     case "outcome": renderOutcome(m.outcome); break;
-    case "error": console.error("server:", m.message); break;
+    case "error":
+      console.error("server:", m.message);
+      showToast(tr(m.message), "error", 8000);
+      break;
   }
 }
 
