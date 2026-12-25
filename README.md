@@ -1,7 +1,7 @@
 # GiveMeVoice
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D18-brightgreen)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D20-brightgreen)](https://nodejs.org/)
 [![Demo](https://img.shields.io/badge/demo-watch%20a%20real%20call-red)](https://drive.google.com/file/d/1ycTWV5zDU4iZj2_g7Y_bovpN3GTDRUfs/view?usp=sharing)
 
 **Voice-first agent that places and answers real phone calls on behalf of a user**—in the callee’s language for the call, with a **live transcript** and **summary in the user’s language** (e.g. Hindi). Built with **Twilio** (PSTN + Media Streams) and **OpenAI Realtime** (speech-to-speech), plus a small **Express** server and browser UI.
@@ -28,6 +28,8 @@
 - [Costs](#costs)
 - [Troubleshooting](#troubleshooting)
 - [Safety & compliance](#safety--compliance)
+- [Who can use the app](#who-can-use-the-app)
+- [Tests](#tests)
 - [Repository layout](#repository-layout)
 - [Background](#background)
 - [Contributing](#contributing)
@@ -46,7 +48,7 @@
 
 | Layer | Technology |
 |-------|------------|
-| Runtime | Node.js 18+ (ES modules) |
+| Runtime | Node.js 20+ (ES modules) |
 | Server | Express, [`ws`](https://github.com/websockets/ws) |
 | Telephony | [Twilio Voice](https://www.twilio.com/docs/voice) + [Media Streams](https://www.twilio.com/docs/voice/twiml/stream) |
 | Voice AI | [OpenAI Realtime API](https://platform.openai.com/docs/guides/realtime) |
@@ -54,7 +56,7 @@
 
 ## Requirements
 
-- **Node.js** ≥ 18  
+- **Node.js** ≥ 20  
 - **Mock only:** nothing else.  
 - **Real calls:** [Twilio](https://www.twilio.com) account + Voice number, [OpenAI](https://platform.openai.com) API key with billing, public **HTTPS/WSS** URL (e.g. [ngrok](https://ngrok.com)) pointing at this server.
 
@@ -172,14 +174,22 @@ cp .env.example .env   # Windows: copy .env.example .env
 
 | Variable | Required for real calls | Description |
 |----------|-------------------------|-------------|
-| `PORT` | No | HTTP port (default `5050`) |
 | `OPENAI_API_KEY` | Yes | OpenAI secret key |
-| `OPENAI_REALTIME_MODEL` | No | Realtime model id (default in `.env.example`) |
-| `OPENAI_TEXT_MODEL` | No | Chat model for translation + summary |
 | `TWILIO_ACCOUNT_SID` | Yes | Twilio Account SID |
 | `TWILIO_AUTH_TOKEN` | Yes | Twilio Auth Token (**never commit**) |
 | `TWILIO_FROM_NUMBER` | Yes | Twilio Voice number, **E.164** (e.g. `+15551234567`) |
 | `PUBLIC_HOSTNAME` | Yes | Public host only: `your-subdomain.ngrok.app`—no `https://`, no path |
+| `APP_PASSWORD` | No | Lets you use the app from other devices. See [Who can use the app](#who-can-use-the-app) |
+| `MAX_CALL_MINUTES` | No | Longest call, 1 to 60 (default `10`) |
+| `MAX_CONCURRENT_CALLS` | No | Calls allowed at once (default `2`) |
+| `RECORD_CALLS` | No | `false` turns recording off (default `true`) |
+| `OPENAI_REALTIME_MODEL` | No | Voice model (default `gpt-realtime-2.1`; `gpt-realtime-2.1-mini` costs less) |
+| `OPENAI_TEXT_MODEL` | No | Translation and summary model (default `gpt-6-luna`) |
+| `OPENAI_TRANSCRIBE_MODEL` | No | Transcribes the other person (default `gpt-transcribe`) |
+| `PORT` | No | HTTP port (default `5050`) |
+| `HOST` | No | Address to listen on (default `127.0.0.1`; use `0.0.0.0` on a hosting service) |
+
+If your `.env` still names a `gpt-4o-realtime-preview` model, remove that line. OpenAI shut those models down in May 2026, along with the beta version of the Realtime API. The server refuses real calls and says why, so nobody's phone rings for a call that can't work.
 
 **Security:** Add `.env` to `.gitignore` (already listed). Rotate keys if exposed.
 
@@ -208,7 +218,7 @@ Trial behavior (verified numbers, trial message) is documented by Twilio:
 
 1. **Upgrade** Twilio (payment method) when you need unverified destinations and production-style calls—confirm limits in Twilio Console.  
 2. Keep the same `.env` contract; `PUBLIC_HOSTNAME` must accept **HTTPS** (`POST /twiml`, status callbacks) and **WSS** (`/media-stream`, `/ui`).  
-3. For stability beyond ngrok free URLs, deploy behind HTTPS (e.g. Fly.io, Render, Railway) with WebSocket support.
+3. For stability beyond ngrok free URLs, deploy behind HTTPS (e.g. Fly.io, Render, Railway) with WebSocket support. Set `HOST=0.0.0.0` and an `APP_PASSWORD` there.
 
 **Compliance:** Call only numbers and use cases you are allowed to use; obtain consent where required. This project does not provide legal advice.
 
@@ -245,6 +255,18 @@ flowchart LR
 
 Audio is **8 kHz μ-law** end to end through Realtime — no transcode on the hot path. The server forwards base64 media frames in both directions and relays transcript events to the browser over a separate socket, so the UI never sits in the audio path.
 
+### When things go wrong
+
+- **Interruptions.** Twilio plays audio more slowly than the model produces it, so the server tracks what has actually been heard. When the other person speaks, it clears the rest and tells the model exactly where it was cut off.
+- **The greeting is the exception.** It says who is calling and that the call is recorded, so it always finishes. Recording starts only after it has been heard.
+- **Keypad tones.** A tone can sound like speech. Interruptions are ignored for 1.8 seconds after one.
+- **The model disconnects or rejects the call.** The server hangs up, so nobody is left on a silent line, and the page says why.
+- **Hanging up.** The agent ends the call itself after saying goodbye. If the other person speaks over the goodbye, it stays on.
+- **Runaway calls.** A time limit is enforced twice: by the server, and by Twilio in case the server goes down.
+- **Lost status messages.** Calls are marked as finished without waiting for Twilio's webhook.
+
+**Known limits:** calls are kept in memory, so restarting the server loses them. The agent can't press keys in a phone menu; it says the option out loud, and ends the call if that doesn't work.
+
 ### Call lifecycle
 
 ```mermaid
@@ -262,12 +284,14 @@ sequenceDiagram
     T->>S: POST /twiml
     S-->>T: Connect + Stream to WSS /media-stream
     T->>S: WSS open, media frames
-    S->>O: audio frames (g711_ulaw)
+    S->>O: greeting, with recording notice
     O-->>S: audio + transcript deltas
     S-->>T: audio frames
+    Note over S,T: recording starts once the greeting is heard
+    T->>S: audio frames
+    S->>O: audio frames (g711_ulaw)
     S-->>U: transcript over WSS /ui
     C-->>T: hangs up
-    T->>S: POST /call-status
     S->>S: summary job → outcome JSON
     S-->>U: outcome (commitment / partial / refused / unclear)
 ```
@@ -281,28 +305,34 @@ sequenceDiagram
 | `GET` | `/api/scenarios` | JSON list of scenario ids |
 | `POST` | `/api/call` | Start **real** outbound call (requires full `.env`) |
 | `POST` | `/api/call/mock` | Start **mock** session (no Twilio/OpenAI) |
-| `POST` | `/incoming-call` | Twilio Voice webhook for inbound calls |
-| `POST` | `/twiml` | Twilio Voice webhook (TwiML) |
-| `POST` | `/call-status` | Twilio status callback |
+| `GET` / `POST` | `/login` | Sign-in page, when `APP_PASSWORD` is set |
+| `POST` | `/incoming-call` | Twilio Voice webhook for inbound calls (signed) |
+| `POST` | `/twiml` | Twilio Voice webhook, TwiML (signed) |
+| `POST` | `/call-status` | Twilio status callback (signed) |
 | `WS` | `/ui?sessionId=` | Browser transcript + outcome stream |
-| `WS` | `/media-stream?sessionId=` | Twilio Media Stream ↔ OpenAI |
+| `WS` | `/media-stream` | Twilio Media Stream ↔ OpenAI (one-time token) |
 
 ## Costs
 
-| Service | Notes |
-|---------|--------|
-| **Twilio trial** | Short tests often $0 until trial credit is used |
-| **Twilio paid** | Per-minute Voice rates—see Twilio pricing |
-| **OpenAI Realtime** | Per connected minute—see OpenAI pricing |
-| **OpenAI Chat** | Small cost per call for translation + JSON summary |
+Estimates from list prices in December 2026, for a US call. They haven't been checked against real bills.
 
-Rough rule: several **short** real tests are often **under a few dollars** on OpenAI if you hang up promptly.
+| Call length | `gpt-realtime-2.1` | `gpt-realtime-2.1-mini` |
+|---|---|---|
+| 2 minutes | $0.17 to $0.28 | $0.08 to $0.11 |
+| 5 minutes | $0.43 to $1.17 | $0.21 to $0.43 |
+| 10 minutes | $0.89 to $4.02 | $0.44 to $1.39 |
+
+The low end assumes OpenAI's discount for repeated input always applies, and the high end assumes it never does. Long calls cost more per minute because each reply bills the whole conversation again. About 2 cents a minute of the total is Twilio, plus $1.15 a month for the number.
+
+After each call, the server prints the reply delay and the number of tokens used.
 
 ## Troubleshooting
 
 | Symptom | Likely fix |
 |---------|------------|
-| `503` on **Make the call** | Incomplete `.env` for real mode (OpenAI + Twilio + `PUBLIC_HOSTNAME`) |
+| `503` on **Make the call** | Incomplete `.env`, or a retired model. The message says which |
+| `403` in the browser | The app opens only on the computer running it until you set `APP_PASSWORD` |
+| `403` in Twilio's logs | `TWILIO_AUTH_TOKEN` or `PUBLIC_HOSTNAME` doesn't match the account or webhook URL |
 | Invalid number / not verified | Trial: add callee to **Verified Caller IDs**; use **E.164** `+1…` |
 | Silence after answer | ngrok host mismatch; OpenAI key/billing/Realtime access—check server logs |
 | No transcript in UI | Use `http://localhost:PORT`, not `file://`; WebSocket must reach same origin |
@@ -313,15 +343,39 @@ Rough rule: several **short** real tests are often **under a few dollars** on Op
 ## Safety & compliance
 
 - On outbound and inbound calls, the agent is prompted to **say in its first turn that it is an assistant acting on the user’s behalf**, and not to pretend to be human. It does **not** give legal advice. It may **cite** statutes factually, like a scripted caller—not as a lawyer.  
-- **Recording:** real calls use Twilio `record: true` so the user has a record of what was said on their behalf.  
+- **Recording:** the greeting says the call is being recorded and transcribed, and recording starts only after that. Some places, including California, need everyone on the call to agree. This isn't legal advice. Set `RECORD_CALLS=false` to turn recording off.
 - **User control:** facts and authorization come from the form; the UI shows both sides of the transcript.  
 - **Mock data** is synthetic for UI testing only.
+
+## Who can use the app
+
+A tunnel puts the whole server on the internet, not just the Twilio webhooks.
+
+- **Without `APP_PASSWORD`**, the pages and API open only in a browser on the computer running the server.
+- **With `APP_PASSWORD`**, they open anywhere after signing in. Ten wrong passwords lock sign-in for 15 minutes.
+- **Twilio's requests** must carry a valid signature, and each phone stream needs a token that works once.
+- **Other websites** can't use your open session to place calls.
+
+## Tests
+
+```bash
+npm test
+```
+
+They run the real server against stand-ins for Twilio and OpenAI, so they need no keys, place no calls and cost nothing. GitHub runs them on every push.
 
 ## Repository layout
 
 | Path | Role |
 |------|------|
-| `server.js` | Express app, Twilio + OpenAI Realtime bridge, UI WebSocket |
+| `server.js` | Express app: pages, API, Twilio webhooks, summaries |
+| `lib/callBridge.js` | One phone call: Twilio ↔ OpenAI Realtime |
+| `lib/realtime.js` | The messages sent to the Realtime API |
+| `lib/playback.js` | Tracks how much of the agent's speech has been heard |
+| `lib/access.js` | Sign-in, same-site checks, Twilio signatures |
+| `lib/callRequest.js` | Checks phone numbers and form input |
+| `lib/config.js` | Reads and checks `.env` |
+| `test/` | Tests |
 | `inbound-config.json` | Configured inbound settings (language, persona) |
 | `mockCall.js` | Scripted mock conversation + outcome |
 | `prompts.js` | Scenario system prompts |

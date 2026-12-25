@@ -20,9 +20,9 @@ function landlordScript(ctx) {
       {
         delayMs: 0,
         role: "agent",
-        ...t(ctx, `Hello, this is an authorized assistant calling on behalf of ${name}, who rents at ${addr}. I'm calling to arrange a repair. Am I speaking with the right person for maintenance at ${co}?`, {
-          hi: `नमस्ते, मैं ${name} की ओर से एक अधिकृत सहायक बोल रहा/रही हूँ, जो ${addr} पर किराए पर रहते/रहती हैं। मैं मरम्मत के लिए फोन कर रहा/रही हूँ। क्या मैं ${co} के लिए सही व्यक्ति से बात कर रहा/रही हूँ?`,
-          es: `Hola, soy un asistente autorizado que llama en nombre de ${name}, quien alquila en ${addr}. Llamo para coordinar una reparación. ¿Hablo con la persona correcta de mantenimiento en ${co}?`,
+        ...t(ctx, `Hello, this is an automated assistant calling on behalf of ${name}, who rents at ${addr}. I'm calling to arrange a repair. Am I speaking with the right person for maintenance at ${co}?`, {
+          hi: `नमस्ते, मैं ${name} की ओर से एक स्वचालित सहायक बोल रहा/रही हूँ, जो ${addr} पर किराए पर रहते/रहती हैं। मैं मरम्मत के लिए फोन कर रहा/रही हूँ। क्या मैं ${co} के लिए सही व्यक्ति से बात कर रहा/रही हूँ?`,
+          es: `Hola, soy un asistente automatizado que llama en nombre de ${name}, quien alquila en ${addr}. Llamo para coordinar una reparación. ¿Hablo con la persona correcta de mantenimiento en ${co}?`,
         }),
       },
       {
@@ -93,17 +93,17 @@ function landlordScript(ctx) {
       if (lang === "hi") {
         return {
           outcome: "commitment",
-          summary_en: `CrossCall reached ${coName} on behalf of ${n}. The office initially delayed repairs but agreed after the agent held firm on habitability and Civil Code §1941.1. Jake Martinez committed to a Saturday 10 a.m. technician visit for heating at ${a}.`,
-          summary_native: `${n} की ओर से CrossCall ने ${coName} से संपर्क किया। शुरू में मरम्मट टाली गई, लेकिन एजेंट ने रहने योग्यता और सिविल कोड §1941.1 पर ज़ोर देने के बाद सहमति मिली। जेक मार्टिनेज़ ने ${a} पर हीटिंग के लिए शनिवार सुबह 10 बजे तकनीशियन भेजने की प्रतिबद्धता जताई।`,
+          summary_en: `GiveMeVoice reached ${coName} on behalf of ${n}. The office initially delayed repairs but agreed after the agent held firm on habitability and Civil Code §1941.1. Jake Martinez committed to a Saturday 10 a.m. technician visit for heating at ${a}.`,
+          summary_native: `${n} की ओर से GiveMeVoice ने ${coName} से संपर्क किया। शुरू में मरम्मट टाली गई, लेकिन एजेंट ने रहने योग्यता और सिविल कोड §1941.1 पर ज़ोर देने के बाद सहमति मिली। जेक मार्टिनेज़ ने ${a} पर हीटिंग के लिए शनिवार सुबह 10 बजे तकनीशियन भेजने की प्रतिबद्धता जताई।`,
           next_steps_en: [
             "Be home or have someone admit the tech Saturday 10 a.m.",
             "Text photos of the heater/plate if anything changes before then.",
-            "If they no-show, document and call back through CrossCall.",
+            "If they no-show, document and call back through GiveMeVoice.",
           ],
           next_steps_native: [
             "शनिवार सुबह 10 बजे घर पर रहें या किसी को तकनीशियन को अंदर लाने दें।",
             "तब तक हीटर की तस्वीरें भेजें अगर स्थिति बदलती है।",
-            "अगर वे न आएं, तो लिखित नोट रखें और CrossCall से दोबारा कॉल करवाएँ।",
+            "अगर वे न आएं, तो लिखित नोट रखें और GiveMeVoice से दोबारा कॉल करवाएँ।",
           ],
           commitments: [
             { what: "Heating repair technician", when: "Saturday 10:00 a.m.", who: "Jake Martinez" },
@@ -113,8 +113,8 @@ function landlordScript(ctx) {
       if (lang === "es") {
         return {
           outcome: "commitment",
-          summary_en: `CrossCall reached ${coName} for ${n}. After pushback, Jake Martínez agreed to send a technician Saturday 10 a.m. for heating at ${a}.`,
-          summary_native: `CrossCall contactó a ${co} por ${n}. Tras la resistencia inicial, Jake Martínez acordó enviar un técnico el sábado a las 10 a. m. por la calefacción en ${a}.`,
+          summary_en: `GiveMeVoice reached ${coName} for ${n}. After pushback, Jake Martínez agreed to send a technician Saturday 10 a.m. for heating at ${a}.`,
+          summary_native: `GiveMeVoice contactó a ${co} por ${n}. Tras la resistencia inicial, Jake Martínez acordó enviar un técnico el sábado a las 10 a. m. por la calefacción en ${a}.`,
           next_steps_en: ["Be available Saturday 10 a.m.", "Photo-document the unit before/after if possible."],
           next_steps_native: ["Disponible sábado 10 a. m.", "Fotos antes/después si es posible."],
           commitments: [{ what: "Reparación de calefacción", when: "Sábado 10:00", who: "Jake Martínez" }],
@@ -122,8 +122,8 @@ function landlordScript(ctx) {
       }
       return {
         outcome: "commitment",
-        summary_en: `CrossCall reached ${coName} for ${n}. Maintenance coordinator Jake Martinez scheduled a heating repair for Saturday at 10 a.m. at ${a}.`,
-        summary_native: `CrossCall reached ${coName} for ${n}. Maintenance coordinator Jake Martinez scheduled a heating repair for Saturday at 10 a.m. at ${a}.`,
+        summary_en: `GiveMeVoice reached ${coName} for ${n}. Maintenance coordinator Jake Martinez scheduled a heating repair for Saturday at 10 a.m. at ${a}.`,
+        summary_native: `GiveMeVoice reached ${coName} for ${n}. Maintenance coordinator Jake Martinez scheduled a heating repair for Saturday at 10 a.m. at ${a}.`,
         next_steps_en: ["Be available Saturday 10 a.m.", "Keep a photo log if conditions worsen."],
         next_steps_native: ["Be available Saturday 10 a.m.", "Keep a photo log if conditions worsen."],
         commitments: [{ what: "Heating repair", when: "Saturday 10:00 a.m.", who: "Jake Martinez" }],
@@ -158,10 +158,10 @@ function genericScript(scenarioId, ctx) {
         role: "agent",
         ...t(
           ctx,
-          `Hello, I'm an authorized assistant calling on behalf of ${name}. I'm calling about ${topic} for ${addr}. Am I speaking with the right department at ${co}?`,
+          `Hello, I'm an automated assistant calling on behalf of ${name}. I'm calling about ${topic} for ${addr}. Am I speaking with the right department at ${co}?`,
           {
-            hi: `नमस्ते, मैं ${name} की ओर से एक अधिकृत सहायक हूँ। मैं ${addr} के लिए ${topic} के बारे में फोन कर रहा/रही हूँ। क्या मैं ${co} के सही विभाग से बात कर रहा/रही हूँ?`,
-            es: `Hola, soy un asistente autorizado que llama en nombre de ${name}. Llamo sobre ${topic} para ${addr}. ¿Es el departamento correcto en ${co}?`,
+            hi: `नमस्ते, मैं ${name} की ओर से एक स्वचालित सहायक हूँ। मैं ${addr} के लिए ${topic} के बारे में फोन कर रहा/रही हूँ। क्या मैं ${co} के सही विभाग से बात कर रहा/रही हूँ?`,
+            es: `Hola, soy un asistente automatizado que llama en nombre de ${name}. Llamo sobre ${topic} para ${addr}. ¿Es el departamento correcto en ${co}?`,
           }
         ),
       },
@@ -205,13 +205,13 @@ function genericScript(scenarioId, ctx) {
     outcomeForLang(lang, c) {
       const base = {
         outcome: "partial",
-        summary_en: `CrossCall reached ${co} for ${c.userName || "the user"}. Staff shared procedural next steps (forms, timeline, main line). No firm appointment was locked in — user should complete online intake and keep receipts.`,
+        summary_en: `GiveMeVoice reached ${co} for ${c.userName || "the user"}. Staff shared procedural next steps (forms, timeline, main line). No firm appointment was locked in — user should complete online intake and keep receipts.`,
         commitments: [],
       };
       if (lang === "hi") {
         return {
           ...base,
-          summary_native: `CrossCall ने ${co} तक ${c.userName || "उपयोगकर्ता"} के लिए पहुँच बनाई। स्टाफ ने प्रक्रिया के अगले चरण बताए (फॉर्म, समय, मुख्य लाइन)। कोई ठोस अपॉइंटमेंट तय नहीं हुआ — उपयोगकर्ता को ऑनलाइन आवेदन पूरा करना चाहिए और रसीदें रखनी चाहिए।`,
+          summary_native: `GiveMeVoice ने ${co} तक ${c.userName || "उपयोगकर्ता"} के लिए पहुँच बनाई। स्टाफ ने प्रक्रिया के अगले चरण बताए (फॉर्म, समय, मुख्य लाइन)। कोई ठोस अपॉइंटमेंट तय नहीं हुआ — उपयोगकर्ता को ऑनलाइन आवेदन पूरा करना चाहिए और रसीदें रखनी चाहिए।`,
           next_steps_en: ["Complete Form A online", "Screenshot confirmation numbers", "Call back if portal errors"],
           next_steps_native: ["ऑनलाइन फॉर्म A पूरा करें", "पुष्टि नंबर का स्क्रीनशॉट लें", "पोर्टल में त्रुटि हो तो दोबारा कॉल करें"],
         };

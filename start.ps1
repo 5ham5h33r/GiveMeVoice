@@ -12,5 +12,5 @@ if (!(Test-Path node_modules)) {
   npm install
 }
 
-Write-Host "`nStarting CrossCall server on http://localhost:5050 ..." -ForegroundColor Green
+Write-Host "`nStarting GiveMeVoice server on http://localhost:5050 ..." -ForegroundColor Green
 npm start
