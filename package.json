@@ -1,12 +1,13 @@
 {
-  "name": "crosscall",
-  "version": "0.1.0",
-  "description": "CrossCall — agentic voice-first navigator that makes phone calls on your behalf in your language.",
+  "name": "givemevoice",
+  "version": "0.2.0",
+  "description": "GiveMeVoice — agentic voice-first navigator that makes phone calls on your behalf in your language.",
   "main": "server.js",
   "type": "module",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test": "node --test"
   },
   "keywords": [
     "twilio",
@@ -21,5 +22,8 @@
     "express": "^4.21.1",
     "twilio": "^5.3.5",
     "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

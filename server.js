@@ -1,4 +1,4 @@
-// CrossCall server.
+// GiveMeVoice server.
 // Bridges: Twilio Media Streams <-> OpenAI Realtime API <-> Browser (UI + transcript)
 
 import "dotenv/config";
@@ -8,56 +8,33 @@ import twilio from "twilio";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { buildPrompt, scenarios } from "./prompts.js";
 import { runMockCall } from "./mockCall.js";
+import { createAccess, requireTwilio, sameSecret } from "./lib/access.js";
+import { bridgeCall } from "./lib/callBridge.js";
+import { cleanContext, toE164 } from "./lib/callRequest.js";
+import { loadConfig } from "./lib/config.js";
+import { connectRealtime, SILENCE_MS } from "./lib/realtime.js";
 
-const {
-  OPENAI_API_KEY,
-  OPENAI_REALTIME_MODEL = "gpt-4o-realtime-preview-2024-12-17",
-  OPENAI_TEXT_MODEL = "gpt-4o-mini",
-  TWILIO_ACCOUNT_SID,
-  TWILIO_AUTH_TOKEN,
-  TWILIO_FROM_NUMBER,
-  PUBLIC_HOSTNAME,
-  PORT = 5050,
-  // --- Inbound (Twilio number -> this app) ---
-  INBOUND_SCENARIO = "inbound",
-  INBOUND_USER_NAME = "the account holder",
-  INBOUND_LANGUAGE = "en",
-} = process.env;
-
-function realCallConfigured() {
-  return !!(
-    OPENAI_API_KEY &&
-    TWILIO_ACCOUNT_SID &&
-    TWILIO_AUTH_TOKEN &&
-    TWILIO_FROM_NUMBER &&
-    PUBLIC_HOSTNAME
-  );
-}
+const config = loadConfig();
+const access = createAccess({ password: config.appPassword });
 
 let twilioClient = null;
 function getTwilioClient() {
-  if (!twilioClient) {
-    if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN) {
-      throw new Error(
-        "Twilio is not configured. Add TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN to .env, or use Run mock call (free)."
-      );
-    }
-    twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
-  }
+  twilioClient ??= twilio(config.twilioAccountSid, config.twilioAuthToken);
   return twilioClient;
 }
+
 // ---------------------------------------------------------------------------
 // Inbound assistant config — persisted to ./inbound-config.json so the app
 // remembers the user's name/persona across restarts.
 // ---------------------------------------------------------------------------
 const INBOUND_CONFIG_PATH = path.resolve("./inbound-config.json");
 const DEFAULT_INBOUND_CONFIG = {
-  scenarioId: INBOUND_SCENARIO,
-  userName: INBOUND_USER_NAME,
-  language: INBOUND_LANGUAGE,
+  scenarioId: config.inboundScenario,
+  userName: config.inboundUserName,
+  language: config.inboundLanguage,
   voice: "alloy",
   persona: "",
 };
@@ -80,8 +57,27 @@ function saveInboundConfig() {
 }
 
 const app = express();
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.disable("x-powered-by");
+app.use((_req, res, next) => {
+  res.set({ "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "same-origin" });
+  next();
+});
+
+// --- Open to everyone: signing in, and the stylesheet that page needs ---
+const formBody = express.urlencoded({ extended: false, limit: "20kb" });
+app.get("/login", (_req, res) => res.sendFile("login.html", { root: "views" }));
+app.post("/login", formBody, access.signIn);
+app.get("/style.css", (_req, res) => res.sendFile("style.css", { root: "public" }));
+
+// --- Open to Twilio only: every request must carry its signature ---
+const fromTwilio = [formBody, requireTwilio({ authToken: config.twilioAuthToken, publicUrl: config.publicUrl })];
+app.post("/incoming-call", fromTwilio, handleIncomingCall);
+app.post("/twiml", fromTwilio, handleOutboundAnswered);
+app.post("/call-status", fromTwilio, handleCallStatus);
+
+// --- Everything below is for the person using the app ---
+app.use(access.requireAccess);
+app.use(express.json({ limit: "100kb" }));
 app.use(express.static("public"));
 
 app.get("/inbound", (_req, res) => res.sendFile("inbound.html", { root: "public" }));
@@ -92,14 +88,21 @@ app.get("/inbound", (_req, res) => res.sendFile("inbound.html", { root: "public"
  */
 const sessions = new Map();
 
+// Ringing time, on top of the longest call we allow.
+const RINGING_ALLOWANCE_MS = 2 * 60 * 1000;
+const maxCallMs = config.maxCallMinutes * 60 * 1000;
+
+const liveCallCount = () => [...sessions.values()].filter((s) => !s.closed && !s.isMock).length;
+
 function makeSession(payload) {
   const sessionId = randomUUID();
   // Two language settings:
   //  - callLanguage: what the AI agent SPEAKS on the phone.
   //  - viewLanguage: what the user reads (transcript translations + summary).
   // Older callers may pass `language` only — treat as both.
-  const callLanguage = payload.callLanguage || payload.language || "en";
-  const viewLanguage = payload.viewLanguage || payload.language || callLanguage;
+  const known = (code) => (LANGUAGE_NAMES[code] ? code : null);
+  const callLanguage = known(payload.callLanguage) || known(payload.language) || "en";
+  const viewLanguage = known(payload.viewLanguage) || known(payload.language) || callLanguage;
   const session = {
     sessionId,
     scenarioId: payload.scenarioId,
@@ -115,8 +118,18 @@ function makeSession(payload) {
     closed: false,
     outcome: null,
     startedAt: Date.now(),
+    // Proves that a phone stream belongs to this call. Works once.
+    streamToken: randomBytes(24).toString("hex"),
   };
   sessions.set(sessionId, session);
+
+  // Twilio's "call ended" message can get lost. Without this, a call could look live forever.
+  session.expiry = setTimeout(() => {
+    if (session.closed) return;
+    markSessionClosed(session);
+    broadcastToUI(session, { type: "call-status", status: "completed" });
+  }, maxCallMs + RINGING_ALLOWANCE_MS);
+  session.expiry.unref();
   return session;
 }
 
@@ -137,6 +150,7 @@ function markSessionClosed(session) {
   if (!session) return;
   if (!session.closed) session.closed = true;
   if (!session.endedAt) session.endedAt = Date.now();
+  clearTimeout(session.expiry);
 }
 
 // ---------------------------------------------------------------------------
@@ -144,22 +158,21 @@ function markSessionClosed(session) {
 // ---------------------------------------------------------------------------
 
 app.get("/api/inbound-config", (_req, res) => {
-  const host = PUBLIC_HOSTNAME ? PUBLIC_HOSTNAME.replace(/^https?:\/\//, "").replace(/\/$/, "") : null;
   res.json({
     ...inboundConfig,
-    webhookUrl: host ? `https://${host}/incoming-call` : null,
-    publicHostConfigured: !!host,
-    inboundNumber: TWILIO_FROM_NUMBER || null,
+    webhookUrl: config.publicUrl ? `${config.publicUrl}/incoming-call` : null,
+    publicHostConfigured: !!config.publicUrl,
+    inboundNumber: config.twilioFromNumber || null,
   });
 });
 
 app.post("/api/inbound-config", (req, res) => {
   const b = req.body || {};
   const next = { ...inboundConfig };
-  if (typeof b.userName === "string") next.userName = b.userName.trim() || DEFAULT_INBOUND_CONFIG.userName;
-  if (typeof b.persona === "string") next.persona = b.persona;
-  if (typeof b.language === "string" && b.language) next.language = b.language;
-  if (typeof b.voice === "string" && b.voice) next.voice = b.voice;
+  if (typeof b.userName === "string") next.userName = b.userName.trim().slice(0, 120) || DEFAULT_INBOUND_CONFIG.userName;
+  if (typeof b.persona === "string") next.persona = b.persona.slice(0, 4000);
+  if (LANGUAGE_NAMES[b.language]) next.language = b.language;
+  if (/^[a-z]{2,20}$/.test(b.voice)) next.voice = b.voice;
   if (typeof b.scenarioId === "string" && scenarios[b.scenarioId]) next.scenarioId = b.scenarioId;
   inboundConfig = next;
   saveInboundConfig();
@@ -249,7 +262,7 @@ app.post("/api/sessions/:id/translate", async (req, res) => {
   if (s.outcomeTranslations[lang]) return res.json(s.outcomeTranslations[lang]);
 
   try {
-    const raw = await gpt([
+    const parsed = await gptJson([
       {
         role: "system",
         content:
@@ -265,8 +278,6 @@ app.post("/api/sessions/:id/translate", async (req, res) => {
           (s.outcome.next_steps_en || []).map((x) => `- ${x}`).join("\n"),
       },
     ]);
-    const cleaned = raw.replace(/^```json\s*|\s*```$/g, "").trim();
-    const parsed = JSON.parse(cleaned);
     const out = {
       language: lang,
       languageName: langName,
@@ -309,24 +320,8 @@ app.post("/api/sessions/:id/end", async (req, res) => {
     return res.json({ ok: true, status: "no_call_sid" });
   }
 
-  // Twilio's REST API rejects `status: "completed"` for calls that haven't
-  // been answered yet ("Call is not in-progress. Cannot redirect."). In that
-  // case we have to use `canceled` instead, which is valid for
-  // queued/ringing/initiated calls. Try the common path first, fall back.
   try {
-    const client = getTwilioClient();
-    let finalStatus = "completed";
-    try {
-      await client.calls(s.callSid).update({ status: "completed" });
-    } catch (e) {
-      const msg = String(e && e.message || "");
-      if (/not.*in[-\s]?progress|cannot.*redirect|21220/i.test(msg)) {
-        await client.calls(s.callSid).update({ status: "canceled" });
-        finalStatus = "canceled";
-      } else {
-        throw e;
-      }
-    }
+    const finalStatus = await endPhoneCall(s.callSid);
 
     // Twilio WILL eventually POST /call-status with the terminal status, which
     // marks the session closed and kicks off summarization. But that webhook
@@ -336,18 +331,30 @@ app.post("/api/sessions/:id/end", async (req, res) => {
     // markSessionClosed / summarizeSession idempotency.
     markSessionClosed(s);
     broadcastToUI(s, { type: "call-status", status: finalStatus });
-    if (finalStatus === "completed" && s.transcript.length) {
-      summarizeSession(s).catch((e) =>
-        console.error("summarize after end error:", e.message)
-      );
-    }
+    if (finalStatus === "completed" && s.transcript.length) summarizeSession(s);
 
     res.json({ ok: true, status: "ended" });
   } catch (e) {
     console.error("end call error:", e.message);
-    res.status(500).json({ error: "end failed: " + e.message });
+    res.status(502).json({ error: "end failed: " + e.message });
   }
 });
+
+/**
+ * Hangs up a phone call. Twilio rejects "completed" for a call that hasn't been answered yet, and
+ * wants "canceled" instead. Returns whichever one worked.
+ */
+async function endPhoneCall(callSid) {
+  const call = getTwilioClient().calls(callSid);
+  try {
+    await call.update({ status: "completed" });
+    return "completed";
+  } catch (e) {
+    if (!/not.*in[-\s]?progress|cannot.*redirect|21220/i.test(String(e?.message))) throw e;
+    await call.update({ status: "canceled" });
+    return "canceled";
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Whole-page UI translation. Bulk-translates short UI strings into a chosen
@@ -373,7 +380,7 @@ function saveUiTranslations() {
 app.post("/api/ui/translate", async (req, res) => {
   const lang = String(req.body?.language || "en");
   const strings = Array.isArray(req.body?.strings)
-    ? req.body.strings.filter((s) => typeof s === "string" && s.length > 0)
+    ? req.body.strings.filter((s) => typeof s === "string" && s.length > 0 && s.length <= 2000).slice(0, 300)
     : [];
   if (!strings.length) return res.json({ language: lang, translations: {} });
 
@@ -396,7 +403,7 @@ app.post("/api/ui/translate", async (req, res) => {
     return res.json({ language: lang, translations: out });
   }
 
-  if (!OPENAI_API_KEY) {
+  if (!config.openaiApiKey) {
     // No API key — fall back to the source text so the UI still renders.
     const out = {};
     for (const s of strings) out[s] = cached[s] || s;
@@ -408,7 +415,7 @@ app.post("/api/ui/translate", async (req, res) => {
   }
 
   try {
-    const raw = await gpt([
+    const parsed = await gptJson([
       {
         role: "system",
         content:
@@ -423,10 +430,6 @@ app.post("/api/ui/translate", async (req, res) => {
       },
       { role: "user", content: JSON.stringify(missing) },
     ]);
-    const cleaned = raw.replace(/^```json\s*|\s*```$/g, "").trim();
-    let parsed;
-    try { parsed = JSON.parse(cleaned); }
-    catch { parsed = {}; }
     for (const s of missing) {
       const v = parsed && typeof parsed[s] === "string" ? parsed[s] : null;
       cached[s] = v || s;
@@ -462,9 +465,9 @@ app.get("/api/scenarios", (_req, res) => {
  */
 app.post("/api/call/mock", (req, res) => {
   try {
-    const { scenarioId, to, language, callLanguage, viewLanguage, ctx } = req.body;
+    const { scenarioId, to, language, callLanguage, viewLanguage } = req.body;
     if (!scenarios[scenarioId]) return res.status(400).json({ error: "Unknown scenario" });
-    const session = makeSession({ scenarioId, language, callLanguage, viewLanguage, ctx });
+    const session = makeSession({ scenarioId, language, callLanguage, viewLanguage, ctx: cleanContext(req.body.ctx) });
     session.isMock = true;
     session.to = to || null;
     res.json({ sessionId: session.sessionId, mock: true });
@@ -478,39 +481,35 @@ app.post("/api/call/mock", (req, res) => {
 });
 
 app.post("/api/call", async (req, res) => {
+  const { scenarioId, language, callLanguage, viewLanguage } = req.body;
+  if (!scenarios[scenarioId]) return res.status(400).json({ error: "Unknown scenario" });
+  const to = toE164(req.body.to);
+  if (!to) return res.status(400).json({ error: "Enter a full phone number, e.g. +13105551234" });
+  if (config.problems.length) {
+    return res.status(503).json({ error: `Real calls aren't set up. ${config.problems.join(" ")} You can still run a mock call.` });
+  }
+  if (liveCallCount() >= config.maxConcurrentCalls) {
+    return res.status(429).json({ error: "Another call is still going. End it first, then try again." });
+  }
+
+  const session = makeSession({ scenarioId, language, callLanguage, viewLanguage, ctx: cleanContext(req.body.ctx) });
+  session.to = to;
   try {
-    const { scenarioId, to, language, callLanguage, viewLanguage, ctx } = req.body;
-    if (!scenarios[scenarioId]) return res.status(400).json({ error: "Unknown scenario" });
-    if (!to) return res.status(400).json({ error: "Missing `to` number" });
-    if (!realCallConfigured()) {
-      return res.status(503).json({
-        error:
-          "Real calls are not configured (need OPENAI_API_KEY, Twilio creds, TWILIO_FROM_NUMBER, PUBLIC_HOSTNAME). Use Run mock call (free) or complete .env.",
-      });
-    }
-
-    const session = makeSession({ scenarioId, language, callLanguage, viewLanguage, ctx });
-    session.to = to;
-
-    // Build absolute URLs Twilio will call.
-    const host = PUBLIC_HOSTNAME.replace(/^https?:\/\//, "").replace(/\/$/, "");
-    const twimlUrl = `https://${host}/twiml?sessionId=${session.sessionId}`;
-    const statusUrl = `https://${host}/call-status?sessionId=${session.sessionId}`;
-
     const call = await getTwilioClient().calls.create({
       to,
-      from: TWILIO_FROM_NUMBER,
-      url: twimlUrl,
-      statusCallback: statusUrl,
+      from: config.twilioFromNumber,
+      url: `${config.publicUrl}/twiml?sessionId=${session.sessionId}`,
+      statusCallback: `${config.publicUrl}/call-status?sessionId=${session.sessionId}`,
       statusCallbackEvent: ["initiated", "ringing", "answered", "completed"],
-      record: true,
+      timeLimit: config.maxCallMinutes * 60, // Twilio enforces this even if our server goes down
     });
-
     session.callSid = call.sid;
+    if (session.closed) await endPhoneCall(call.sid); // they hung up while Twilio was still dialling
     res.json({ sessionId: session.sessionId, callSid: call.sid });
   } catch (err) {
-    console.error("POST /api/call failed:", err);
-    res.status(500).json({ error: String(err.message || err) });
+    markSessionClosed(session);
+    console.error("Placing the call failed:", err.message);
+    res.status(502).json({ error: `Twilio couldn't place the call: ${err.message}` });
   }
 });
 
@@ -519,29 +518,16 @@ app.post("/api/call", async (req, res) => {
  *   Phone Numbers -> Manage -> Active numbers -> your number ->
  *   Voice Configuration -> "A call comes in" -> Webhook ->
  *   https://<PUBLIC_HOSTNAME>/incoming-call  (HTTP POST)
- *
- * GET is also supported so you can sanity-check the URL in a browser.
  */
 function handleIncomingCall(req, res) {
-  if (!PUBLIC_HOSTNAME || !OPENAI_API_KEY) {
-    res.type("text/xml");
-    return res.send(
-      `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Server is not fully configured. Check OPENAI_API_KEY and PUBLIC_HOSTNAME.</Say></Response>`
-    );
-  }
   const cfg = inboundConfig;
-  if (!scenarios[cfg.scenarioId]) {
-    console.error(`Incoming call: unknown scenarioId=${cfg.scenarioId}`);
-    res.type("text/xml");
-    return res.send(
-      `<?xml version="1.0" encoding="UTF-8"?><Response><Say>Inbound scenario is not configured.</Say></Response>`
-    );
+  if (!config.openaiApiKey || !scenarios[cfg.scenarioId]) {
+    console.error("Incoming call refused: OPENAI_API_KEY is missing or the inbound scenario is unknown.");
+    return sendTwiml(res, (twiml) => twiml.say("Sorry, this number isn't set up to take calls yet."));
   }
+  if (liveCallCount() >= config.maxConcurrentCalls) return sendTwiml(res, (twiml) => twiml.reject({ reason: "busy" }));
 
-  const from = (req.body && req.body.From) || req.query.From || "unknown";
-  const to = (req.body && req.body.To) || req.query.To || "unknown";
-  const callSid = (req.body && req.body.CallSid) || req.query.CallSid || null;
-
+  const { From: from = "unknown", To: to = "unknown", CallSid: callSid = null } = req.body;
   const session = makeSession({
     scenarioId: cfg.scenarioId,
     language: cfg.language,
@@ -556,71 +542,45 @@ function handleIncomingCall(req, res) {
   });
   session.isInbound = true;
   session.callSid = callSid;
-  console.log(
-    `[${session.sessionId}] inbound call from ${from} -> ${to} (scenario=${cfg.scenarioId}, userName=${cfg.userName})`
-  );
-
-  const host = PUBLIC_HOSTNAME.replace(/^https?:\/\//, "").replace(/\/$/, "");
-  const streamUrl = `wss://${host}/media-stream`;
-  const statusUrl = `https://${host}/call-status?sessionId=${session.sessionId}`;
-  res.type("text/xml");
-  res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <Stream url="${streamUrl}" statusCallback="${statusUrl}">
-      <Parameter name="sessionId" value="${session.sessionId}" />
-    </Stream>
-  </Connect>
-</Response>`);
+  console.log(`[${session.sessionId}] inbound call (scenario=${cfg.scenarioId})`);
+  sendTwiml(res, (twiml) => connectStream(twiml, session));
 }
-app.post("/incoming-call", handleIncomingCall);
-app.get("/incoming-call", handleIncomingCall);
 
-// Twilio fetches this when the call connects.
-app.post("/twiml", (req, res) => {
-  if (!PUBLIC_HOSTNAME) {
-    res.type("text/xml");
-    return res.send(`<?xml version="1.0" encoding="UTF-8"?><Response><Say>Server misconfiguration: PUBLIC_HOSTNAME missing.</Say></Response>`);
-  }
-  const sessionId = req.query.sessionId;
-  const host = PUBLIC_HOSTNAME.replace(/^https?:\/\//, "").replace(/\/$/, "");
-  // Twilio <Stream> strips query-string args from the url — must use <Parameter> for the sessionId.
+// Twilio asks for this when the person we called picks up.
+function handleOutboundAnswered(req, res) {
+  const session = sessions.get(req.query.sessionId);
+  if (!session || session.closed) return sendTwiml(res, (twiml) => twiml.hangup());
+  sendTwiml(res, (twiml) => connectStream(twiml, session));
+}
+
+function sendTwiml(res, build) {
+  const twiml = new twilio.twiml.VoiceResponse();
+  build(twiml);
+  res.type("text/xml").send(twiml.toString());
+}
+
+function connectStream(twiml, session) {
+  const stream = twiml.connect().stream({ url: `wss://${config.publicHost}/media-stream` });
+  // Twilio drops anything after "?" in the stream address, so these go in as parameters.
   // https://www.twilio.com/docs/voice/twiml/stream#custom-parameters
-  const streamUrl = `wss://${host}/media-stream`;
-  res.type("text/xml");
-  res.send(`<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect>
-    <Stream url="${streamUrl}">
-      <Parameter name="sessionId" value="${sessionId}" />
-    </Stream>
-  </Connect>
-</Response>`);
-});
+  stream.parameter({ name: "sessionId", value: session.sessionId });
+  stream.parameter({ name: "token", value: session.streamToken });
+}
 
-app.post("/call-status", async (req, res) => {
-  const sessionId = req.query.sessionId;
-  const status = req.body.CallStatus;
-  const session = sessions.get(sessionId);
-  if (session) {
-    broadcastToUI(session, { type: "call-status", status });
-    // Mark the session closed on any terminal status so the call history filter
-    // ("Live only", etc.) doesn't treat finished calls as still in progress.
-    if (status === "completed" || status === "failed" ||
-        status === "no-answer" || status === "busy" || status === "canceled") {
-      markSessionClosed(session);
-    }
-    if (status === "completed") {
-      await summarizeSession(session).catch((e) =>
-        console.error("summarize error:", e)
-      );
-    }
-  }
+const ENDED_STATUSES = new Set(["completed", "failed", "no-answer", "busy", "canceled"]);
+
+function handleCallStatus(req, res) {
   res.sendStatus(204);
-});
+  const session = sessions.get(req.query.sessionId);
+  const status = req.body.CallStatus;
+  if (!session || !status) return;
+  broadcastToUI(session, { type: "call-status", status });
+  if (ENDED_STATUSES.has(status)) markSessionClosed(session);
+  if (status === "completed") summarizeSession(session);
+}
 
 // ---------------------------------------------------------------------------
-// Post-call summary + translation (GPT-4o text model)
+// Post-call summary + translation
 // ---------------------------------------------------------------------------
 const LANGUAGE_NAMES = {
   hi: "Hindi",
@@ -632,23 +592,27 @@ const LANGUAGE_NAMES = {
   tl: "Tagalog",
 };
 
-async function gpt(messages) {
-  if (!OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is not set");
-  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+const TEXT_TIMEOUT_MS = 30_000;
+
+async function gpt(messages, options = {}) {
+  if (!config.openaiApiKey) throw new Error("OPENAI_API_KEY is not set");
+  const r = await fetch(`${config.openaiBaseUrl}/chat/completions`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${OPENAI_API_KEY}`,
+      Authorization: `Bearer ${config.openaiApiKey}`,
     },
-    body: JSON.stringify({
-      model: OPENAI_TEXT_MODEL,
-      temperature: 0.2,
-      messages,
-    }),
+    body: JSON.stringify({ model: config.textModel, messages, ...options }),
+    signal: AbortSignal.timeout(TEXT_TIMEOUT_MS),
   });
   if (!r.ok) throw new Error(`OpenAI chat error: ${r.status} ${await r.text()}`);
   const j = await r.json();
   return j.choices[0].message.content;
+}
+
+/** The same, for prompts that ask for JSON. */
+async function gptJson(messages) {
+  return JSON.parse(await gpt(messages, { response_format: { type: "json_object" } }));
 }
 
 async function translateLine(text, lang) {
@@ -668,8 +632,13 @@ async function translateLine(text, lang) {
   }
 }
 
-async function summarizeSession(session) {
-  if (session.outcome) return;
+/** Several events can end a call. Whichever comes first starts the summary, and the rest share it. */
+function summarizeSession(session) {
+  session.summary ??= writeSummary(session);
+  return session.summary;
+}
+
+async function writeSummary(session) {
   const transcriptText = session.transcript
     .map((t) => `${t.role === "agent" ? "Agent" : "Other party"}: ${t.text}`)
     .join("\n");
@@ -689,7 +658,7 @@ async function summarizeSession(session) {
     return;
   }
   try {
-    const raw = await gpt([
+    const parsed = await gptJson([
       {
         role: "system",
         content:
@@ -709,11 +678,9 @@ async function summarizeSession(session) {
         content: `Transcript:\n${transcriptText}`,
       },
     ]);
-    const cleaned = raw.replace(/^```json\s*|\s*```$/g, "").trim();
-    const parsed = JSON.parse(cleaned);
     session.outcome = { ...parsed, language: lang, languageName: langName };
   } catch (e) {
-    console.error("summarize parse error:", e.message);
+    console.error("Writing the summary failed:", e.message);
     session.outcome = {
       outcome: "unclear",
       summary_en: "Summary unavailable.",
@@ -728,37 +695,36 @@ async function summarizeSession(session) {
 // ---------------------------------------------------------------------------
 // HTTP + WebSocket server
 // ---------------------------------------------------------------------------
-const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
-
-server.on("upgrade", (req, socket, head) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
-  if (url.pathname === "/media-stream" || url.pathname === "/ui") {
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      ws.crossCallPath = url.pathname;
-      ws.crossCallSessionId = url.searchParams.get("sessionId");
-      // Optional: the page language the viewer is reading the app in. Used for
-      // line-by-line transcript translations so e.g. a Hindi inbound call is
-      // shown to an English-reading operator with English translations.
-      ws.crossCallViewerLang = url.searchParams.get("lang") || null;
-      wss.emit("connection", ws, req);
-    });
-  } else {
-    socket.destroy();
-  }
+app.use((err, _req, res, _next) => {
+  const status = err.status >= 400 && err.status < 500 ? err.status : 500;
+  if (status === 500) console.error("Request failed:", err);
+  res.status(status).json({ error: status === 500 ? "Something went wrong on the server." : "That request wasn't valid." });
 });
 
-wss.on("connection", (ws) => {
-  if (ws.crossCallPath === "/ui") {
-    handleUISocket(ws);
-  } else if (ws.crossCallPath === "/media-stream") {
-    handleTwilioMediaSocket(ws);
+const server = http.createServer(app);
+// Messages are small: about 20 ms of phone audio at a time, and nothing at all from the browser.
+const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+server.on("upgrade", (req, socket, head) => {
+  const refuse = (status) => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+  if (!URL.canParse(req.url, "http://localhost")) return refuse("400 Bad Request");
+  const url = new URL(req.url, "http://localhost");
+  const accept = (handle) => wss.handleUpgrade(req, socket, head, handle);
+
+  // Twilio's stream proves itself with the one-time token in its first message.
+  if (url.pathname === "/media-stream") return accept(handlePhoneStream);
+
+  if (url.pathname === "/ui" && access.isAllowed(req)) {
+    // Optional: the page language the viewer is reading the app in. Used for line-by-line transcript
+    // translations so e.g. a Hindi inbound call is shown to an English-reading operator in English.
+    return accept((ws) => handleUISocket(ws, url.searchParams.get("sessionId"), url.searchParams.get("lang")));
   }
+  refuse("403 Forbidden");
 });
 
 // --- UI socket: browser <-> server (live transcript) ---
-function handleUISocket(ws) {
-  const sessionId = ws.crossCallSessionId;
+function handleUISocket(ws, sessionId, viewerLang) {
+  ws.on("error", (e) => console.error("Browser connection error:", e.message));
   const session = sessions.get(sessionId);
   if (!session) {
     ws.send(JSON.stringify({ type: "error", message: "Unknown sessionId" }));
@@ -767,7 +733,6 @@ function handleUISocket(ws) {
   }
   session.uiSockets.add(ws);
 
-  const viewerLang = ws.crossCallViewerLang;
   const callLang = session.callLanguage || session.language;
 
   // Inbound calls never had an explicit "view language" picked in a form — the
@@ -837,258 +802,73 @@ function handleUISocket(ws) {
   ws.on("close", () => session.uiSockets.delete(ws));
 }
 
-// --- Twilio media stream socket: bridges to OpenAI Realtime ---
-function handleTwilioMediaSocket(twilioWs) {
-  // sessionId arrives from Twilio's <Parameter> in the `start` event — NOT the URL query
-  // (Twilio strips query params from <Stream url>). We lazily init once `start` lands.
-  // See: https://www.twilio.com/docs/voice/twiml/stream#custom-parameters
-  if (!OPENAI_API_KEY) {
-    console.error("media-stream: OPENAI_API_KEY missing");
-    twilioWs.close();
-    return;
-  }
-
-  let sessionId = null;
-  let session = null;
-  let openAiWs = null;
-  let streamSid = null;
-  /** When Twilio reports DTMF (e.g. trial "press any key"), OpenAI server_vad often fires
-   * `speech_started` on the tone. Sending `clear` to Twilio right then wipes outbound audio
-   * and can make the call drop or sound like an immediate hang-up. */
-  let lastInboundDtmfAt = 0;
-  let twilioStreamStartedAt = 0;
-  const BARGE_IN_CLEAR_IGNORE_MS = 1800;
-
-  let assistantBuffer = ""; // accumulating text of current AI response
-  let userBuffer = ""; // accumulating partial transcription of other party
-
-  async function bootOpenAi() {
-    const callLang = session.callLanguage || session.language || "en";
-    const callLangName = LANGUAGE_NAMES[callLang] || "English";
-    const promptCtx = {
-      ...(session.ctx || {}),
-      callLanguageName: callLangName,
-      // Older inbound prompt template still reads `languageName`.
-      languageName: callLangName,
-    };
-    const { instructions, voice } = buildPrompt(session.scenarioId, promptCtx);
-    let { openingLine } = buildPrompt(session.scenarioId, promptCtx);
-    console.log(
-      `[${sessionId}] media-stream opened, scenario=${session.scenarioId}, ` +
-      `callLang=${callLangName}, viewLang=${session.viewLanguage || session.language}`
-    );
-
-    // If the call's spoken language isn't English, translate the seed greeting so the
-    // first words the callee hears are in the right language. Safe fallback on failure.
-    if (callLang !== "en" && openingLine) {
-      try {
-        const translated = await translateLine(openingLine, callLang);
-        if (translated) openingLine = translated;
-      } catch (e) {
-        console.error(`[${sessionId}] opening-line translate failed:`, e.message);
-      }
-    }
-
-    openAiWs = new WebSocket(
-      `wss://api.openai.com/v1/realtime?model=${OPENAI_REALTIME_MODEL}`,
-      {
-        headers: {
-          Authorization: `Bearer ${OPENAI_API_KEY}`,
-          "OpenAI-Beta": "realtime=v1",
-        },
-      }
-    );
-
-    openAiWs.on("open", () => onOpenAiOpen(instructions, openingLine, voice));
-    openAiWs.on("message", onOpenAiMessage);
-    openAiWs.on("close", () => {
-      console.log(`[${sessionId}] OpenAI closed`);
-      // If the realtime model disappears mid-call, Twilio will keep the line
-      // open with no audio (silent call). Tear down the Twilio stream so the
-      // caller hangs up cleanly instead of staring at an unresponsive agent.
-      if (session && !session.closed) {
-        console.log(`[${sessionId}] OpenAI went away during live call — hanging up Twilio stream`);
-        try {
-          if (twilioWs.readyState === WebSocket.OPEN) twilioWs.close();
-        } catch {}
-        // Best-effort hangup via REST so Twilio's call record closes immediately.
-        if (session.callSid && !session.isMock) {
-          getTwilioClient().calls(session.callSid)
-            .update({ status: "completed" })
-            .catch((err) => {
-              const msg = String(err && err.message || "");
-              if (/not.*in[-\s]?progress|cannot.*redirect|21220/i.test(msg)) {
-                return getTwilioClient().calls(session.callSid).update({ status: "canceled" }).catch(() => {});
-              }
-              console.error(`[${sessionId}] hangup after OpenAI close failed:`, msg);
-            });
-        }
-      }
-    });
-    openAiWs.on("error", (e) => console.error(`[${sessionId}] OpenAI error:`, e.message));
-  }
-
-  function onOpenAiOpen(instructions, openingLine, voice) {
-    console.log(`[${sessionId}] OpenAI Realtime connected`);
-    openAiWs.send(
-      JSON.stringify({
-        type: "session.update",
-        session: {
-          // Slightly less sensitive VAD reduces false "speech" on DTMF / line noise (e.g. trial keypress).
-          turn_detection: { type: "server_vad", threshold: 0.62, silence_duration_ms: 650 },
-          input_audio_format: "g711_ulaw",
-          output_audio_format: "g711_ulaw",
-          voice: voice || "alloy",
-          instructions,
-          modalities: ["text", "audio"],
-          temperature: 0.7,
-          input_audio_transcription: { model: "whisper-1" },
-        },
-      })
-    );
-    // Kick off with an opening line so the AI speaks first when the callee picks up.
-    openAiWs.send(
-      JSON.stringify({
-        type: "conversation.item.create",
-        item: {
-          type: "message",
-          role: "assistant",
-          content: [{ type: "text", text: openingLine }],
-        },
-      })
-    );
-    openAiWs.send(JSON.stringify({ type: "response.create" }));
-  }
-
-  async function onOpenAiMessage(raw) {
-    let evt;
-    try { evt = JSON.parse(raw.toString()); } catch { return; }
-
-    switch (evt.type) {
-      case "response.audio.delta": {
-        if (streamSid && evt.delta) {
-          twilioWs.send(
-            JSON.stringify({
-              event: "media",
-              streamSid,
-              media: { payload: evt.delta },
-            })
-          );
-        }
-        break;
-      }
-      case "response.audio_transcript.delta": {
-        assistantBuffer += evt.delta || "";
-        break;
-      }
-      case "response.audio_transcript.done":
-      case "response.done": {
-        const text = assistantBuffer.trim();
-        assistantBuffer = "";
-        if (text && session) await pushTranscript(session, "agent", text);
-        break;
-      }
-      case "conversation.item.input_audio_transcription.completed": {
-        const text = (evt.transcript || "").trim();
-        if (text && session) await pushTranscript(session, "counterparty", text);
-        break;
-      }
-      case "input_audio_buffer.speech_started": {
-        if (!streamSid) break;
-        const msSinceDtmf = Date.now() - lastInboundDtmfAt;
-        if (lastInboundDtmfAt && msSinceDtmf < BARGE_IN_CLEAR_IGNORE_MS) {
-          console.log(
-            `[${sessionId}] skip barge-in clear (${msSinceDtmf}ms after DTMF — likely trial keypress tone)`
-          );
-          break;
-        }
-        const msSinceTwilioStart = twilioStreamStartedAt ? Date.now() - twilioStreamStartedAt : Infinity;
-        if (twilioStreamStartedAt && msSinceTwilioStart < 120) {
-          console.log(`[${sessionId}] skip barge-in clear (${msSinceTwilioStart}ms after Twilio start — ordering)`);
-          break;
-        }
-        twilioWs.send(JSON.stringify({ event: "clear", streamSid }));
-        break;
-      }
-      case "error": {
-        console.error(`[${sessionId}] OpenAI error:`, JSON.stringify(evt));
-        break;
-      }
-      default:
-        break;
-    }
-  }
-
-  twilioWs.on("message", (raw) => {
-    let data;
-    try { data = JSON.parse(raw.toString()); } catch { return; }
-    switch (data.event) {
-      case "connected":
-        console.log(`media-stream: Twilio connected`);
-        break;
-      case "start": {
-        streamSid = data.start.streamSid;
-        twilioStreamStartedAt = Date.now();
-        // Twilio sends custom <Parameter> values here.
-        const params = data.start.customParameters || {};
-        const incomingSessionId = params.sessionId || params.sessionid || null;
-        if (!incomingSessionId) {
-          console.error(`media-stream: start with no sessionId param — closing. start=`, JSON.stringify(data.start));
-          try { twilioWs.close(); } catch {}
-          return;
-        }
-        sessionId = incomingSessionId;
-        session = sessions.get(sessionId);
-        if (!session) {
-          console.error(`media-stream: unknown sessionId ${sessionId} — closing`);
-          try { twilioWs.close(); } catch {}
-          return;
-        }
-        console.log(`[${sessionId}] Twilio stream started ${streamSid}`);
-        bootOpenAi();
-        break;
-      }
-      case "dtmf":
-        lastInboundDtmfAt = Date.now();
-        console.log(`[${sessionId}] Twilio DTMF digit=${data.dtmf?.digit ?? "?"}`);
-        break;
-      case "media":
-        if (openAiWs && openAiWs.readyState === WebSocket.OPEN) {
-          openAiWs.send(
-            JSON.stringify({
-              type: "input_audio_buffer.append",
-              audio: data.media.payload,
-            })
-          );
-        }
-        break;
-      case "stop":
-        console.log(`[${sessionId}] Twilio stream stopped`);
-        try { if (openAiWs) openAiWs.close(); } catch {}
-        try { twilioWs.close(); } catch {}
-        break;
-      default:
-        break;
-    }
+// --- Phone audio: Twilio <-> OpenAI Realtime (see lib/callBridge.js) ---
+function handlePhoneStream(twilioWs) {
+  bridgeCall({
+    twilioWs,
+    claimSession,
+    describeCall,
+    connectModel: () => connectRealtime(config),
+    maxCallMs,
+    actions: {
+      onTurn: pushTranscript,
+      onProblem: (session, message) => broadcastToUI(session, { type: "error", message }),
+      startRecording,
+      hangUp: (session) => {
+        if (!session.callSid) return;
+        endPhoneCall(session.callSid).catch((e) => console.error(`[${session.sessionId}] hang-up failed:`, e.message));
+      },
+      onFinished: (session, stats) => {
+        logCallStats(session, stats);
+        markSessionClosed(session);
+        broadcastToUI(session, { type: "call-status", status: "completed" });
+        summarizeSession(session);
+      },
+    },
   });
-
-  twilioWs.on("close", () => {
-    console.log(`[${sessionId || "?"}] Twilio ws closed`);
-    try { if (openAiWs) openAiWs.close(); } catch {}
-    if (session && !session.closed) {
-      markSessionClosed(session);
-      broadcastToUI(session, { type: "call-status", status: "completed" });
-      // Inbound calls don't get a Twilio /call-status webhook the way /api/call does,
-      // so we generate the outcome here when the media stream goes away.
-      if (!session.outcome) {
-        summarizeSession(session).catch((e) => console.error("summarize (inbound) error:", e));
-      }
-    }
-  });
-  twilioWs.on("error", (e) => console.error(`[${sessionId}] Twilio ws error:`, e.message));
 }
 
-async function pushTranscript(session, role, text) {
+/** Hands over a waiting call to the phone stream that knows its token. Each token works once. */
+function claimSession(sessionId, token) {
+  const session = sessions.get(sessionId);
+  if (!session || session.closed || !session.streamToken) return null;
+  if (!sameSecret(token, session.streamToken)) return null;
+  session.streamToken = null;
+  return session;
+}
+
+function describeCall(session) {
+  const languageName = LANGUAGE_NAMES[session.callLanguage] || "English";
+  const { instructions, openingLine, voice } = buildPrompt(session.scenarioId, {
+    ...session.ctx,
+    callLanguageName: languageName,
+    languageName, // the inbound prompt still reads this name
+    recorded: config.recordCalls,
+  });
+  return { instructions, openingLine, languageName, voice, transcribeModel: config.transcribeModel };
+}
+
+function startRecording(session) {
+  if (!config.recordCalls || !session.callSid) return;
+  getTwilioClient()
+    .calls(session.callSid)
+    .recordings.create()
+    .catch((e) => console.error(`[${session.sessionId}] couldn't start recording:`, e.message));
+}
+
+/** Real numbers for how quickly the agent replies and what each call uses. */
+function logCallStats(session, { replyDelaysMs, inputTokens, cachedTokens, outputTokens }) {
+  const seconds = Math.round((Date.now() - session.startedAt) / 1000);
+  const sorted = [...replyDelaysMs].sort((a, b) => a - b);
+  const typical = sorted.length ? `${sorted[Math.floor(sorted.length / 2)]} ms` : "not measured";
+  console.log(
+    `[${session.sessionId}] call ended after ${seconds} s (including ringing). ` +
+      `Typical reply delay: ${typical}, plus ${SILENCE_MS} ms spent waiting for silence. ` +
+      `Tokens: ${inputTokens} in (${cachedTokens} cached), ${outputTokens} out.`
+  );
+}
+
+function pushTranscript(session, role, text) {
   const entry = { role, text, at: Date.now() };
   session.transcript.push(entry);
   broadcastToUI(session, { type: "transcript", ...entry });
@@ -1129,21 +909,14 @@ setInterval(() => {
   if (evicted) console.log(`session-gc: evicted ${evicted} session(s) older than ${SESSION_RETENTION_MS / 3600000}h`);
 }, 60 * 60 * 1000).unref();
 
-server.listen(PORT, () => {
-  console.log(`\nGiveMeVoice server listening on http://localhost:${PORT}`);
-  if (realCallConfigured()) {
-    console.log(`Public host (for Twilio + WSS):  ${PUBLIC_HOSTNAME}`);
-    console.log(`Real outbound calls: enabled. Use ngrok (or similar) on port ${PORT}.`);
-    if (OPENAI_API_KEY && PUBLIC_HOSTNAME) {
-      console.log(
-        `Inbound calls: configure Twilio number voice webhook ->  https://${PUBLIC_HOSTNAME}/incoming-call  (HTTP POST)`
-      );
-      console.log(`Inbound scenario: ${INBOUND_SCENARIO} | user name: ${INBOUND_USER_NAME}`);
-    }
+server.listen(config.port, config.host, () => {
+  console.log(`\nGiveMeVoice: http://localhost:${config.port}`);
+  console.log("Mock calls: ready.");
+  if (config.problems.length) {
+    console.log(`Real calls: off. ${config.problems.join(" ")}`);
   } else {
-    console.log(
-      "Real outbound calls: disabled (set OPENAI_API_KEY, Twilio creds, TWILIO_FROM_NUMBER, PUBLIC_HOSTNAME)."
-    );
-    console.log('Mock calls: enabled — click "Run mock call (free)" in the UI.');
+    console.log(`Real calls: ready, up to ${config.maxCallMinutes} minutes each, ${config.recordCalls ? "recorded after the greeting" : "not recorded"}.`);
+    console.log(`Inbound webhook for Twilio: ${config.publicUrl}/incoming-call (HTTP POST)`);
   }
+  console.log(config.appPassword ? "Sign-in: required." : "Sign-in: off. The app opens only on this computer.");
 });
