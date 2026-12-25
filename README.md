@@ -40,7 +40,7 @@
 - **Live UI**: transcript, optional line-by-line translation, post-call **outcome** JSON (commitment / partial / refused / unclear + next steps).
 - **Mock mode**: full UI rehearsal with **no** Twilio, OpenAI, or tunnel—canned dialogue and outcome.
 - **Scenarios** (prompted flows): landlord habitability (CA §1941.1 framing), utility hardship, wage-claim intake info, school records, and inbound message taking—see `prompts.js`.
-- Agent framed as **acting on the user’s behalf**; disclaims **legal advice**; identifies as an assistant when asked.
+- Agent framed as **acting on the user’s behalf**; disclaims **legal advice**; prompted to say in its first turn that it is an assistant acting for the user.
 
 ## Stack
 
@@ -312,7 +312,7 @@ Rough rule: several **short** real tests are often **under a few dollars** on Op
 
 ## Safety & compliance
 
-- The agent **identifies as an assistant** when asked; it does **not** give legal advice. It may **cite** statutes factually, like a scripted caller—not as a lawyer.  
+- On outbound and inbound calls, the agent is prompted to **say in its first turn that it is an assistant acting on the user’s behalf**, and not to pretend to be human. It does **not** give legal advice. It may **cite** statutes factually, like a scripted caller—not as a lawyer.  
 - **Recording:** real calls use Twilio `record: true` so the user has a record of what was said on their behalf.  
 - **User control:** facts and authorization come from the form; the UI shows both sides of the transcript.  
 - **Mock data** is synthetic for UI testing only.
