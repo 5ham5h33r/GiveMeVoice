@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sign in · GiveMeVoice</title>
+    <link rel="stylesheet" href="/style.css" />
+    <style>
+      .sign-in { max-width: 22rem; margin: 18vh auto 0; padding: 0 1.25rem; }
+      .sign-in h1 { margin: 0 0 1.25rem; font-family: var(--font-serif); }
+      .sign-in label { display: block; font-weight: 600; }
+      .sign-in input {
+        display: block; box-sizing: border-box; width: 100%; margin: 0.4rem 0 1rem; padding: 0.7rem 0.8rem;
+        border: 1px solid var(--border-strong); background: var(--panel); color: var(--text); font: inherit;
+      }
+      .sign-in button {
+        padding: 0.75rem 1.4rem; border: 0; background: var(--ink); color: var(--paper);
+        font: 600 1rem var(--font-sans); cursor: pointer;
+      }
+      .sign-in [role="alert"] { margin: 0 0 1rem; color: var(--danger); }
+    </style>
+    <script>
+      try {
+        const saved = localStorage.getItem("gmv-ui-theme");
+        const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+        document.documentElement.setAttribute("data-theme", saved || (dark ? "dark" : "light"));
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <main class="sign-in">
+      <h1>GiveMeVoice</h1>
+      <p role="alert" id="problem" hidden></p>
+      <form method="post" action="/login">
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus />
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+    <script>
+      const problems = {
+        password: "That password isn't right. It's the APP_PASSWORD in your .env file.",
+        wait: "Too many wrong passwords. Wait 15 minutes, then try again.",
+      };
+      const message = problems[new URLSearchParams(location.search).get("problem")];
+      if (message) {
+        const box = document.getElementById("problem");
+        box.textContent = message;
+        box.hidden = false;
+      }
+    </script>
+  </body>
+</html>
